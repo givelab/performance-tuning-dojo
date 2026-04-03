@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Performance Tuning Dojo - EC サイト</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #f0f2f5;
+      color: #333;
+    }
+
+    header {
+      background: #1a1a2e;
+      color: white;
+      padding: 16px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    header h1 { font-size: 1.2rem; }
+
+    .badge {
+      background: #e74c3c;
+      color: white;
+      padding: 4px 10px;
+      border-radius: 20px;
+      font-size: 0.75rem;
+      font-weight: bold;
+    }
+
+    .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 24px;
+    }
+
+    .tab-btn {
+      padding: 10px 24px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 0.95rem;
+      background: white;
+      color: #666;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+      transition: all 0.2s;
+    }
+
+    .tab-btn.active {
+      background: #1a1a2e;
+      color: white;
+    }
+
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .toolbar {
+      display: flex;
+      gap: 12px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    input, select {
+      padding: 8px 12px;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      font-size: 0.9rem;
+    }
+
+    button.primary {
+      padding: 8px 20px;
+      background: #3498db;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.9rem;
+    }
+
+    button.primary:hover { background: #2980b9; }
+
+    .stats-bar {
+      background: #fff3cd;
+      border: 1px solid #ffc107;
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      font-size: 0.875rem;
+      display: flex;
+      gap: 24px;
+      flex-wrap: wrap;
+    }
+
+    .stats-bar .stat { color: #856404; }
+    .stats-bar .stat strong { color: #e74c3c; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: white;
+      border-radius: 10px;
+      padding: 16px;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+      transition: transform 0.15s;
+    }
+
+    .card:hover { transform: translateY(-2px); }
+
+    .card h3 {
+      font-size: 0.95rem;
+      margin-bottom: 8px;
+      line-height: 1.4;
+      color: #1a1a2e;
+    }
+
+    .card .price {
+      font-size: 1.2rem;
+      font-weight: bold;
+      color: #e74c3c;
+      margin: 8px 0;
+    }
+
+    .card .meta {
+      font-size: 0.8rem;
+      color: #888;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .card .category-tag {
+      display: inline-block;
+      background: #e8f4fd;
+      color: #2980b9;
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-size: 0.75rem;
+      margin-bottom: 8px;
+    }
+
+    .stars { color: #f39c12; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: white;
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+    }
+
+    th {
+      background: #1a1a2e;
+      color: white;
+      padding: 12px 16px;
+      text-align: left;
+      font-size: 0.875rem;
+    }
+
+    td {
+      padding: 12px 16px;
+      border-bottom: 1px solid #f0f0f0;
+      font-size: 0.875rem;
+    }
+
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #f8f9fa; }
+
+    .status-badge {
+      padding: 3px 10px;
+      border-radius: 12px;
+      font-size: 0.75rem;
+      font-weight: bold;
+    }
+
+    .status-pending    { background: #fff3cd; color: #856404; }
+    .status-processing { background: #cce5ff; color: #004085; }
+    .status-shipped    { background: #d1ecf1; color: #0c5460; }
+    .status-delivered  { background: #d4edda; color: #155724; }
+    .status-cancelled  { background: #f8d7da; color: #721c24; }
+
+    .pagination {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      margin-top: 24px;
+    }
+
+    .pagination button {
+      padding: 8px 16px;
+      border: 1px solid #ddd;
+      background: white;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .pagination button.current {
+      background: #1a1a2e;
+      color: white;
+      border-color: #1a1a2e;
+    }
+
+    .pagination button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .loading {
+      text-align: center;
+      padding: 48px;
+      color: #888;
+      font-size: 1.1rem;
+    }
+
+    .error {
+      background: #f8d7da;
+      color: #721c24;
+      padding: 16px;
+      border-radius: 8px;
+      margin: 16px 0;
+    }
+
+    .response-time {
+      font-size: 0.8rem;
+      color: #888;
+      margin-top: 8px;
+    }
+
+    .response-time.slow { color: #e74c3c; font-weight: bold; }
+  </style>
+</head>
+<body>
+
+<header>
+  <h1>Performance Tuning Dojo — EC サイト</h1>
+  <span class="badge">チューニング前（遅い）</span>
+</header>
+
+<div class="container">
+
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('products')">商品一覧</button>
+    <button class="tab-btn" onclick="switchTab('orders')">注文一覧</button>
+    <button class="tab-btn" onclick="switchTab('stats')">クエリ統計</button>
+  </div>
+
+  <!-- ── 商品一覧パネル ─────────────────────────────────── -->
+  <div id="panel-products" class="panel active">
+    <div class="toolbar">
+      <input id="search-q" type="text" placeholder="商品名で検索..." style="width:220px" />
+      <select id="filter-category">
+        <option value="">全カテゴリ</option>
+      </select>
+      <button class="primary" onclick="loadProducts(1)">検索</button>
+      <span id="products-response-time" class="response-time"></span>
+    </div>
+
+    <div id="products-stats" class="stats-bar" style="display:none"></div>
+    <div id="products-grid" class="grid">
+      <div class="loading">読み込み中...</div>
+    </div>
+    <div id="products-pagination" class="pagination"></div>
+  </div>
+
+  <!-- ── 注文一覧パネル ─────────────────────────────────── -->
+  <div id="panel-orders" class="panel">
+    <div class="toolbar">
+      <input id="filter-user-id" type="number" placeholder="ユーザーID" style="width:140px" />
+      <select id="filter-status">
+        <option value="">全ステータス</option>
+        <option value="pending">pending</option>
+        <option value="processing">processing</option>
+        <option value="shipped">shipped</option>
+        <option value="delivered">delivered</option>
+        <option value="cancelled">cancelled</option>
+      </select>
+      <input id="filter-date-from" type="date" />
+      <input id="filter-date-to" type="date" />
+      <button class="primary" onclick="loadOrders(1)">検索</button>
+      <span id="orders-response-time" class="response-time"></span>
+    </div>
+
+    <div id="orders-stats" class="stats-bar" style="display:none"></div>
+    <div id="orders-table-wrap"></div>
+    <div id="orders-pagination" class="pagination"></div>
+  </div>
+
+  <!-- ── クエリ統計パネル ───────────────────────────────── -->
+  <div id="panel-stats" class="panel">
+    <div class="toolbar">
+      <button class="primary" onclick="loadStats()">統計を更新</button>
+      <small style="color:#888">pg_stat_statements から上位10件の遅いクエリを表示</small>
+    </div>
+    <div id="stats-table-wrap">
+      <div class="loading">統計を取得中...</div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+  // ──────────────────────────────────────────────────────
+  // タブ切り替え
+  // ──────────────────────────────────────────────────────
+  function switchTab(name) {
+    document.querySelectorAll('.tab-btn').forEach((b, i) => {
+      const panels = ['products', 'orders', 'stats'];
+      b.classList.toggle('active', panels[i] === name);
+    });
+    document.querySelectorAll('.panel').forEach(p => {
+      p.classList.toggle('active', p.id === `panel-${name}`);
+    });
+    if (name === 'stats') loadStats();
+  }
+
+  // ──────────────────────────────────────────────────────
+  // 共通: fetch wrapper（レスポンス時間を計測）
+  // ──────────────────────────────────────────────────────
+  async function apiFetch(url) {
+    const t0 = performance.now();
+    const res = await fetch(url);
+    const ms = Math.round(performance.now() - t0);
+    const data = await res.json();
+    return { data, ms };
+  }
+
+  // ──────────────────────────────────────────────────────
+  // カテゴリ一覧をロード（ページ初期化時）
+  // ──────────────────────────────────────────────────────
+  async function loadCategories() {
+    try {
+      const { data } = await apiFetch('/api/products/?limit=1');
+      // カテゴリ API は省略しているため商品の category_name を利用
+    } catch (e) { /* ignore */ }
+  }
+
+  // ──────────────────────────────────────────────────────
+  // 商品一覧ロード
+  // ──────────────────────────────────────────────────────
+  let productsPage = 1;
+
+  async function loadProducts(page = 1) {
+    productsPage = page;
+    const grid = document.getElementById('products-grid');
+    const statsDiv = document.getElementById('products-stats');
+    const rtEl = document.getElementById('products-response-time');
+    grid.innerHTML = '<div class="loading">読み込み中...</div>';
+
+    const q = document.getElementById('search-q').value.trim();
+    const cat = document.getElementById('filter-category').value;
+
+    let url;
+    if (q) {
+      url = `/api/products/search/?q=${encodeURIComponent(q)}&page=${page}&limit=20`;
+    } else {
+      url = `/api/products/?page=${page}&limit=20`;
+      if (cat) url += `&category_id=${cat}`;
+    }
+
+    try {
+      const { data, ms } = await apiFetch(url);
+
+      // レスポンス時間表示
+      rtEl.textContent = `応答時間: ${ms}ms`;
+      rtEl.className = 'response-time' + (ms > 500 ? ' slow' : '');
+
+      // 統計バー
+      statsDiv.style.display = 'flex';
+      statsDiv.innerHTML = `
+        <span class="stat">総件数: <strong>${data.total.toLocaleString()}</strong> 件</span>
+        <span class="stat">ページ: <strong>${data.page} / ${data.pages}</strong></span>
+        <span class="stat">応答: <strong>${ms}ms</strong>${ms > 500 ? ' ⚠ 遅い！' : ''}</span>
+      `;
+
+      // 商品カード
+      grid.innerHTML = '';
+      if (data.items.length === 0) {
+        grid.innerHTML = '<div class="loading">該当商品なし</div>';
+      } else {
+        data.items.forEach(p => {
+          const stars = p.avg_rating
+            ? '★'.repeat(Math.round(p.avg_rating)) + '☆'.repeat(5 - Math.round(p.avg_rating))
+            : '─';
+          grid.innerHTML += `
+            <div class="card">
+              <span class="category-tag">${p.category_name || '未分類'}</span>
+              <h3>${escHtml(p.name)}</h3>
+              <div class="price">¥${p.price.toLocaleString()}</div>
+              <div class="meta">
+                <span class="stars">${stars}</span>
+                <span>在庫: ${p.stock}</span>
+                <span>レビュー: ${p.review_count}件</span>
+              </div>
+            </div>
+          `;
+        });
+      }
+
+      // ページネーション
+      renderPagination('products-pagination', data.page, data.pages, loadProducts);
+    } catch (e) {
+      grid.innerHTML = `<div class="error">エラー: ${e.message}</div>`;
+    }
+  }
+
+  // ──────────────────────────────────────────────────────
+  // 注文一覧ロード
+  // ──────────────────────────────────────────────────────
+  async function loadOrders(page = 1) {
+    const wrap = document.getElementById('orders-table-wrap');
+    const statsDiv = document.getElementById('orders-stats');
+    const rtEl = document.getElementById('orders-response-time');
+    wrap.innerHTML = '<div class="loading">読み込み中...</div>';
+
+    const userId = document.getElementById('filter-user-id').value;
+    const status = document.getElementById('filter-status').value;
+    const dateFrom = document.getElementById('filter-date-from').value;
+    const dateTo = document.getElementById('filter-date-to').value;
+
+    let url = `/api/orders/?page=${page}&limit=20`;
+    if (userId) url += `&user_id=${userId}`;
+    if (status) url += `&status=${status}`;
+    if (dateFrom) url += `&date_from=${dateFrom}`;
+    if (dateTo) url += `&date_to=${dateTo}`;
+
+    try {
+      const { data, ms } = await apiFetch(url);
+
+      rtEl.textContent = `応答時間: ${ms}ms`;
+      rtEl.className = 'response-time' + (ms > 1000 ? ' slow' : '');
+
+      statsDiv.style.display = 'flex';
+      statsDiv.innerHTML = `
+        <span class="stat">総件数: <strong>${data.total.toLocaleString()}</strong> 件</span>
+        <span class="stat">ページ: <strong>${data.page} / ${data.pages}</strong></span>
+        <span class="stat">応答: <strong>${ms}ms</strong>${ms > 1000 ? ' ⚠ 非常に遅い！' : ''}</span>
+      `;
+
+      // テーブル描画
+      let html = `
+        <table>
+          <thead>
+            <tr>
+              <th>注文ID</th><th>ユーザーID</th><th>ステータス</th>
+              <th>合計金額</th><th>明細数</th><th>注文日時</th>
+            </tr>
+          </thead>
+          <tbody>
+      `;
+      data.items.forEach(o => {
+        const statusClass = `status-${o.status}`;
+        html += `
+          <tr>
+            <td>#${o.id}</td>
+            <td>${o.user_id}</td>
+            <td><span class="status-badge ${statusClass}">${o.status}</span></td>
+            <td>¥${o.total_amount.toLocaleString()}</td>
+            <td>${o.items.length} 件</td>
+            <td>${new Date(o.created_at).toLocaleDateString('ja-JP')}</td>
+          </tr>
+        `;
+      });
+      html += '</tbody></table>';
+      wrap.innerHTML = html;
+
+      renderPagination('orders-pagination', data.page, data.pages, loadOrders);
+    } catch (e) {
+      wrap.innerHTML = `<div class="error">エラー: ${e.message}</div>`;
+    }
+  }
+
+  // ──────────────────────────────────────────────────────
+  // クエリ統計ロード
+  // ──────────────────────────────────────────────────────
+  async function loadStats() {
+    const wrap = document.getElementById('stats-table-wrap');
+    wrap.innerHTML = '<div class="loading">統計取得中...</div>';
+
+    try {
+      const { data } = await apiFetch('/api/stats');
+      const rows = data.slow_queries;
+
+      if (!rows || rows.length === 0) {
+        wrap.innerHTML = '<div class="loading">統計データなし（APIを叩いてから再確認してください）</div>';
+        return;
+      }
+
+      let html = `
+        <table>
+          <thead>
+            <tr>
+              <th>平均実行時間(ms)</th><th>呼び出し回数</th>
+              <th>合計時間(ms)</th><th>返却行数</th><th>クエリプレビュー</th>
+            </tr>
+          </thead>
+          <tbody>
+      `;
+      rows.forEach(r => {
+        const slow = r.mean_ms > 100;
+        html += `
+          <tr style="${slow ? 'background:#fff8f8' : ''}">
+            <td style="${slow ? 'color:#e74c3c;font-weight:bold' : ''}">${r.mean_ms}</td>
+            <td>${r.calls}</td>
+            <td>${r.total_ms}</td>
+            <td>${r.rows}</td>
+            <td style="font-family:monospace;font-size:0.8rem">${escHtml(r.query_preview)}</td>
+          </tr>
+        `;
+      });
+      html += '</tbody></table>';
+      wrap.innerHTML = html;
+    } catch (e) {
+      wrap.innerHTML = `<div class="error">エラー: ${e.message}</div>`;
+    }
+  }
+
+  // ──────────────────────────────────────────────────────
+  // ページネーション描画
+  // ──────────────────────────────────────────────────────
+  function renderPagination(containerId, current, total, loadFn) {
+    const el = document.getElementById(containerId);
+    if (total <= 1) { el.innerHTML = ''; return; }
+
+    const pages = [];
+    if (current > 1) pages.push({ label: '← 前', page: current - 1 });
+    for (let p = Math.max(1, current - 2); p <= Math.min(total, current + 2); p++) {
+      pages.push({ label: String(p), page: p, current: p === current });
+    }
+    if (current < total) pages.push({ label: '次 →', page: current + 1 });
+
+    el.innerHTML = pages.map(p => `
+      <button class="${p.current ? 'current' : ''}" onclick="${loadFn.name}(${p.page})">
+        ${p.label}
+      </button>
+    `).join('');
+  }
+
+  // ──────────────────────────────────────────────────────
+  // XSS 対策
+  // ──────────────────────────────────────────────────────
+  function escHtml(str) {
+    if (!str) return '';
+    return str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  // ──────────────────────────────────────────────────────
+  // 初期ロード
+  // ──────────────────────────────────────────────────────
+  loadProducts(1);
+</script>
+</body>
+</html>

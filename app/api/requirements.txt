@@ -1,0 +1,15 @@
+# Web フレームワーク
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+
+# DB ドライバ（同期版：意図的に非効率なコードを書きやすくするため）
+psycopg2-binary==2.9.9
+
+# Redis クライアント（Chapter4 で使用）
+redis==5.0.8
+
+# 環境変数管理
+python-dotenv==1.0.1
+
+# レスポンス型・バリデーション
+pydantic==2.8.2

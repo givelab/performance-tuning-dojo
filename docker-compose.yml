@@ -1,0 +1,81 @@
+version: "3.9"
+
+# ============================================================
+# DB Performance Tuning Dojo
+# docker-compose up --build で全サービスが起動し、
+# seed dataが自動投入される構成
+# ============================================================
+
+services:
+  # ── PostgreSQL 16 ──────────────────────────────────────────
+  postgres:
+    build: ./db
+    container_name: dojo_postgres
+    environment:
+      POSTGRES_USER: dojo
+      POSTGRES_PASSWORD: dojo_pass
+      POSTGRES_DB: dojo_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # pg_stat_statements を有効化するためカスタム設定を渡す
+    command: >
+      postgres
+      -c shared_preload_libraries=pg_stat_statements
+      -c pg_stat_statements.track=all
+      -c pg_stat_statements.max=10000
+      -c log_min_duration_statement=100
+      -c log_statement=all
+      -c log_destination=stderr
+      -c logging_collector=off
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dojo -d dojo_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Redis 7 ────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: dojo_redis
+    ports:
+      - "6379:6379"
+    command: redis-server --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── FastAPI ────────────────────────────────────────────────
+  api:
+    build: ./app/api
+    container_name: dojo_api
+    environment:
+      DATABASE_URL: postgresql://dojo:dojo_pass@postgres:5432/dojo_db
+      REDIS_URL: redis://redis:6379/0
+      # SLOW_QUERY_THRESHOLD_MS: 100  # ← Chapter1で確認する閾値
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      # ホットリロード用（Chapter3/4で編集したコードが即反映）
+      - ./app/api:/app
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ── nginx (frontend) ──────────────────────────────────────
+  nginx:
+    build: ./app/frontend
+    container_name: dojo_nginx
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
