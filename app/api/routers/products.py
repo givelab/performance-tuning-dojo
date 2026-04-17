@@ -1,20 +1,29 @@
 """
-routers/products.py : 商品一覧・詳細 API
+routers/products.py (TUNED): 最適化済み商品 API
 
-【意図的な問題点】（Chapter1〜4 で順番に解決する）
-  1. N+1 問題: 商品一覧ループ内でカテゴリを1件ずつ取得
-  2. N+1 問題: 商品ごとにレビュー平均を個別クエリで取得
-  3. OFFSET ページネーション: 深いページほど遅くなる
-  4. Redis 未使用: 毎回DBに問い合わせている
-  5. SELECT *: 不要なカラムも全件取得
+【改善点】
+  Ch.2 インデックス:
+    - idx_products_category_id  → カテゴリ絞り込みが Seq Scan → Index Scan
+    - idx_products_name_trgm    → LIKE 検索が GIN インデックスを使用
+
+  Ch.3 N+1解消:
+    - list_products: 41クエリ → 1クエリ (LEFT JOIN + GROUP BY + COUNT OVER)
+    - get_product:   3クエリ → 2クエリ (JOIN + DB側集計、レビューはLIMIT付き)
+
+  Ch.4 Redis Look-aside キャッシュ:
+    - 商品詳細: TTL 300秒 (5分)
+    - 商品一覧: TTL 60秒  (1分)
 """
 
-import time
+import json
 import logging
 from fastapi import APIRouter, HTTPException, Query, Request
 
-logger = logging.getLogger("dojo_api.products")
+logger = logging.getLogger("dojo_api_tuned.products")
 router = APIRouter()
+
+CACHE_TTL_LIST   = 60    # 商品一覧: 1分
+CACHE_TTL_DETAIL = 300   # 商品詳細: 5分
 
 
 @router.get("/")
@@ -25,182 +34,224 @@ def list_products(
     category_id: int = Query(default=None, description="カテゴリIDでフィルタ"),
 ):
     """
-    商品一覧取得 API
+    GOOD: 1クエリで商品・カテゴリ・レビュー集計を一括取得
+    ─────────────────────────────────────────────────────────
+    改善前: 20件取得で 41クエリ
+      1 (商品一覧) + 20 (カテゴリ N+1) + 20 (レビュー N+1) = 41
 
-    BAD: N+1 問題あり
-      - 商品をループして、カテゴリ名を1件ずつ個別クエリで取得
-      - 商品をループして、レビュー平均を1件ずつ個別クエリで取得
-      → 20件の商品一覧 = 1(商品) + 20(カテゴリ) + 20(レビュー) = 41クエリ!
+    改善後: 1クエリで完結
+      LEFT JOIN categories  → カテゴリ名をJOINで取得
+      LEFT JOIN reviews     → レビューを結合
+      GROUP BY              → AVG(rating), COUNT(DISTINCT r.id) をDB側で集計
+      COUNT(*) OVER()       → ページネーション総数を追加クエリなしで取得
 
-    BAD: OFFSET ページネーション
-      - page=1000 なら 20,000 行スキャンしてから20件返す
+    + Redis Look-aside キャッシュ (TTL 60s)
     """
     db_cursor = request.app.state.db_cursor
-    offset = (page - 1) * limit
+    redis     = request.app.state.redis_client
+    offset    = (page - 1) * limit
 
+    cache_key = f"tuned:products:list:p={page}:l={limit}:c={category_id}"
+
+    # ── キャッシュチェック ─────────────────────────────────────
+    if redis:
+        cached = redis.get(cache_key)
+        if cached:
+            logger.info(f"list_products: cache HIT ({cache_key})")
+            return json.loads(cached)
+
+    # ── DB クエリ (1本のみ) ────────────────────────────────────
     with db_cursor() as cur:
-        # BAD: SELECT * で不要なカラムも取得（descriptionが大きい）
+        params = []
+        where  = ""
         if category_id:
-            cur.execute(
-                "SELECT * FROM products WHERE category_id = %s LIMIT %s OFFSET %s",
-                (category_id, limit, offset),
-            )
-        else:
-            # BAD: インデックスなしで全件スキャン
-            cur.execute(
-                "SELECT * FROM products LIMIT %s OFFSET %s",
-                (limit, offset),
-            )
-        products = cur.fetchall()
+            where = "WHERE p.category_id = %s"
+            params.append(category_id)
 
-        result = []
-        for product in products:
-            # BAD: N+1 問題 その1
-            # 商品ごとにカテゴリ名を個別クエリで取得
-            # products が 20件なら、このクエリが 20回実行される！
-            cur.execute(
-                "SELECT name FROM categories WHERE id = %s",
-                (product["category_id"],),
-            )
-            category = cur.fetchone()
-            category_name = category["name"] if category else None
+        cur.execute(f"""
+            SELECT
+                p.id,
+                p.name,
+                p.price,
+                p.stock,
+                c.name                      AS category_name,
+                COALESCE(AVG(r.rating), 0)  AS avg_rating,
+                COUNT(DISTINCT r.id)        AS review_count,
+                COUNT(*) OVER()             AS total_count
+            FROM products p
+            LEFT JOIN categories c ON c.id = p.category_id
+            LEFT JOIN reviews     r ON r.product_id = p.id
+            {where}
+            GROUP BY p.id, p.name, p.price, p.stock, c.name
+            ORDER BY p.id
+            LIMIT %s OFFSET %s
+        """, params + [limit, offset])
+        rows = cur.fetchall()
 
-            # BAD: N+1 問題 その2
-            # 商品ごとにレビュー平均を個別クエリで取得
-            # さらに 20回のクエリが追加される！
-            cur.execute(
-                "SELECT AVG(rating) as avg_rating, COUNT(*) as count FROM reviews WHERE product_id = %s",
-                (product["id"],),
-            )
-            review_stats = cur.fetchone()
+    if not rows:
+        result = {"items": [], "total": 0, "page": page, "limit": limit, "pages": 0}
+    else:
+        total  = rows[0]["total_count"]
+        result = {
+            "items": [
+                {
+                    "id":            r["id"],
+                    "name":          r["name"],
+                    "price":         float(r["price"]),
+                    "stock":         r["stock"],
+                    "category_name": r["category_name"],
+                    "avg_rating":    float(r["avg_rating"]) if r["avg_rating"] else None,
+                    "review_count":  r["review_count"],
+                }
+                for r in rows
+            ],
+            "total": total,
+            "page":  page,
+            "limit": limit,
+            "pages": (total + limit - 1) // limit,
+        }
 
-            result.append({
-                "id": product["id"],
-                "name": product["name"],
-                "price": float(product["price"]),
-                "stock": product["stock"],
-                "category_name": category_name,
-                "avg_rating": float(review_stats["avg_rating"]) if review_stats["avg_rating"] else None,
-                "review_count": review_stats["count"],
-            })
+    # ── キャッシュ書き込み ─────────────────────────────────────
+    if redis:
+        redis.setex(cache_key, CACHE_TTL_LIST, json.dumps(result))
+        logger.info(f"list_products: cache SET ({cache_key}, TTL={CACHE_TTL_LIST}s)")
 
-        # BAD: 件数カウントも別クエリ（カバリングインデックスで改善できる）
-        if category_id:
-            cur.execute(
-                "SELECT COUNT(*) FROM products WHERE category_id = %s",
-                (category_id,),
-            )
-        else:
-            cur.execute("SELECT COUNT(*) FROM products")
-        total = cur.fetchone()["count"]
-
-    logger.info(f"list_products: {len(result)} 件取得（page={page}, offset={offset}）")
-
-    return {
-        "items": result,
-        "total": total,
-        "page": page,
-        "limit": limit,
-        "pages": (total + limit - 1) // limit,
-    }
+    logger.info(f"list_products: {len(result['items'])} 件取得 (page={page}, 1クエリ完了)")
+    return result
 
 
 @router.get("/{product_id}")
 def get_product(product_id: int, request: Request):
     """
-    商品詳細取得 API
+    GOOD: Redis Look-aside キャッシュ + JOIN で2クエリ化
+    ─────────────────────────────────────────────────────────
+    改善前:
+      - SELECT * FROM products             (全カラム取得)
+      - SELECT name FROM categories        (N+1 個別クエリ)
+      - SELECT ... FROM reviews WHERE ...  (全件取得後Pythonで集計)
+      合計: 3クエリ + Python側でAvg計算 + 全レビュー読み込み
 
-    BAD: キャッシュなし
-      - 同じ商品 ID へのリクエストが多くても毎回 DB にアクセス
-      - Chapter4 で Redis Look-aside キャッシュを実装して改善する
+    改善後:
+      - 1クエリ: JOIN + DB側でAVG/COUNT集計
+      - 1クエリ: 最新10件のレビューだけ取得 (LIMIT 10)
+      合計: 2クエリ (+ キャッシュヒット時は0クエリ)
     """
     db_cursor = request.app.state.db_cursor
+    redis     = request.app.state.redis_client
 
+    cache_key = f"tuned:product:{product_id}"
+
+    # ── キャッシュチェック ─────────────────────────────────────
+    if redis:
+        cached = redis.get(cache_key)
+        if cached:
+            logger.info(f"get_product: cache HIT (product_id={product_id})")
+            return json.loads(cached)
+
+    # ── DB クエリ ─────────────────────────────────────────────
     with db_cursor() as cur:
-        # BAD: SELECT * で description（大きいテキスト）も取得
-        cur.execute("SELECT * FROM products WHERE id = %s", (product_id,))
+        # GOOD: JOIN でカテゴリ取得 + AVG/COUNT を DB 側に委譲
+        cur.execute("""
+            SELECT
+                p.id, p.name, p.description, p.price, p.stock,
+                c.name                     AS category_name,
+                COALESCE(AVG(r.rating), 0) AS avg_rating,
+                COUNT(r.id)                AS review_count
+            FROM products p
+            LEFT JOIN categories c ON c.id = p.category_id
+            LEFT JOIN reviews     r ON r.product_id = p.id
+            WHERE p.id = %s
+            GROUP BY p.id, p.name, p.description, p.price, p.stock, c.name
+        """, (product_id,))
         product = cur.fetchone()
 
         if not product:
             raise HTTPException(status_code=404, detail="Product not found")
 
-        # BAD: N+1 の個別クエリ（詳細でも別クエリ）
-        cur.execute("SELECT name FROM categories WHERE id = %s", (product["category_id"],))
-        category = cur.fetchone()
-
-        # BAD: レビュー全件取得してアプリ側で集計
-        # → DB に集計させれば1クエリで済む
-        cur.execute(
-            "SELECT rating, comment, created_at FROM reviews WHERE product_id = %s ORDER BY created_at DESC",
-            (product_id,),
-        )
+        # GOOD: LIMIT 10 を SQL 側に付与 — 全件フェッチしない
+        cur.execute("""
+            SELECT rating, comment, created_at
+            FROM reviews
+            WHERE product_id = %s
+            ORDER BY created_at DESC
+            LIMIT 10
+        """, (product_id,))
         reviews = cur.fetchall()
 
-        # BAD: アプリ側で集計（DB の AVG を使えば良い）
-        avg_rating = sum(r["rating"] for r in reviews) / len(reviews) if reviews else None
-
-    return {
-        "id": product["id"],
-        "name": product["name"],
-        "description": product["description"],
-        "price": float(product["price"]),
-        "stock": product["stock"],
-        "category_name": category["name"] if category else None,
-        "avg_rating": avg_rating,
+    result = {
+        "id":            product["id"],
+        "name":          product["name"],
+        "description":   product["description"],
+        "price":         float(product["price"]),
+        "stock":         product["stock"],
+        "category_name": product["category_name"],
+        "avg_rating":    float(product["avg_rating"]) if product["avg_rating"] else None,
+        "review_count":  product["review_count"],
         "reviews": [
             {
-                "rating": r["rating"],
-                "comment": r["comment"],
+                "rating":     r["rating"],
+                "comment":    r["comment"],
                 "created_at": r["created_at"].isoformat(),
             }
-            for r in reviews[:10]  # 先頭10件のみ返す（が全件取得している）
+            for r in reviews
         ],
     }
+
+    # ── キャッシュ書き込み ─────────────────────────────────────
+    if redis:
+        redis.setex(cache_key, CACHE_TTL_DETAIL, json.dumps(result))
+        logger.info(f"get_product: cache SET (product_id={product_id}, TTL={CACHE_TTL_DETAIL}s)")
+
+    return result
 
 
 @router.get("/search/")
 def search_products(
     request: Request,
-    q: str = Query(..., min_length=1, description="検索キーワード"),
+    q: str  = Query(..., min_length=1, description="検索キーワード"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
 ):
     """
-    商品名検索 API
+    GOOD: pg_trgm GIN インデックスを利用した高速 LIKE 検索
+    ─────────────────────────────────────────────────────────
+    改善前: LIKE '%keyword%' で 50,000件 Seq Scan
+    改善後: idx_products_name_trgm (GIN) でインデックス検索
+      → pg_trgm がトライグラムに分解して前後ワイルドカードでも高速化
 
-    BAD: LIKE '%keyword%' で前後ワイルドカード
-      → インデックスが使えず全件 Seq Scan
-      → 50,000件の products を全部スキャン
-
-    Chapter2 で pg_trgm インデックスを使った改善を学習
+    + COUNT(*) OVER() で件数カウントを追加クエリなしに取得
     """
     db_cursor = request.app.state.db_cursor
     offset = (page - 1) * limit
 
     with db_cursor() as cur:
-        # BAD: 前後ワイルドカードの LIKE はインデックス不使用
-        cur.execute(
-            """
-            SELECT p.id, p.name, p.price, p.stock, c.name AS category_name
+        cur.execute("""
+            SELECT
+                p.id, p.name, p.price, p.stock,
+                c.name         AS category_name,
+                COUNT(*) OVER() AS total_count
             FROM products p
             LEFT JOIN categories c ON c.id = p.category_id
-            WHERE p.name LIKE %s
+            WHERE p.name ILIKE %s
+            ORDER BY p.id
             LIMIT %s OFFSET %s
-            """,
-            (f"%{q}%", limit, offset),
-        )
-        items = cur.fetchall()
+        """, (f"%{q}%", limit, offset))
+        rows = cur.fetchall()
 
-        cur.execute(
-            "SELECT COUNT(*) FROM products WHERE name LIKE %s",
-            (f"%{q}%",),
-        )
-        total = cur.fetchone()["count"]
-
+    total = rows[0]["total_count"] if rows else 0
     return {
         "query": q,
-        "items": [dict(i) for i in items],
+        "items": [
+            {
+                "id":            r["id"],
+                "name":          r["name"],
+                "price":         float(r["price"]),
+                "stock":         r["stock"],
+                "category_name": r["category_name"],
+            }
+            for r in rows
+        ],
         "total": total,
-        "page": page,
+        "page":  page,
         "limit": limit,
     }

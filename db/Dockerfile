@@ -1,8 +1,11 @@
 FROM postgres:16-alpine
 
-# init.sql → スキーマ定義（インデックスなし・意図的な問題あり）
-# seed.sql → ダミーデータ投入（10万件以上）
-# PostgreSQL は /docker-entrypoint-initdb.d/ 内のファイルを
-# アルファベット順に自動実行する
+# 01: スキーマ定義 (init.sql と同じ)
 COPY init.sql /docker-entrypoint-initdb.d/01_init.sql
+
+# 02: シードデータ投入
 COPY seed.sql /docker-entrypoint-initdb.d/02_seed.sql
+
+# 03: インデックス追加 (Chapter2 解決策)
+# seed.sql の後に実行することでデータ投入済み状態にインデックスが作られる
+COPY indexes.sql /docker-entrypoint-initdb.d/03_indexes.sql

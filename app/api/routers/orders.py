@@ -1,206 +1,283 @@
 """
-routers/orders.py : 注文一覧・詳細 API
+routers/orders.py (TUNED): 最適化済み注文 API
 
-【意図的な問題点】（Chapter1〜4 で順番に解決する）
-  1. 全件取得後にアプリ側でフィルタリング（DB 側で絞り込まない）
-  2. N+1 問題: 注文ごとに order_items を個別取得
-  3. N+1 問題: 注文明細ごとに product 名を個別取得
-  4. 日付フィルタなのに created_at インデックスなし
-  5. Redis 未使用: ユーザー別注文サマリのキャッシュなし
+【改善点】
+  Ch.2 インデックス:
+    - idx_orders_user_id          → ユーザー別注文が Seq Scan → Index Scan
+    - idx_orders_status           → ステータス絞り込み高速化
+    - idx_orders_created_at       → 日付範囲検索高速化
+    - idx_orders_user_created     → 複合絞り込み (user + date)
+    - idx_order_items_order_id    → 注文明細取得高速化
+
+  Ch.3 N+1解消 + Python側フィルタ廃止:
+    - list_orders: 全件Python取得 → SQL WHERE/LIMIT + 2クエリ構成
+      (orders 1本 + items一括 1本 = 合計2クエリ、どんな件数でも固定)
+    - order_stats: Python集計 → GROUP BY でDB側に委譲
+    - get_order:   4クエリ (3層N+1) → 2クエリ (JOIN)
+
+  Ch.4 Redis キャッシュ:
+    - order_stats: TTL 300秒 (変化が少ない統計データ)
+    - get_order:   TTL 60秒  (注文詳細)
 """
 
+import json
 import logging
-from datetime import datetime, date
+from datetime import date
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 
-logger = logging.getLogger("dojo_api.orders")
+logger = logging.getLogger("dojo_api_tuned.orders")
 router = APIRouter()
+
+CACHE_TTL_STATS  = 300   # 統計: 5分
+CACHE_TTL_DETAIL = 60    # 注文詳細: 1分
 
 
 @router.get("/")
 def list_orders(
     request: Request,
-    user_id: Optional[int] = Query(default=None, description="ユーザーIDでフィルタ"),
-    status: Optional[str] = Query(default=None, description="ステータスでフィルタ"),
+    user_id:   Optional[int]  = Query(default=None, description="ユーザーIDでフィルタ"),
+    status:    Optional[str]  = Query(default=None, description="ステータスでフィルタ"),
     date_from: Optional[date] = Query(default=None, description="開始日 (YYYY-MM-DD)"),
-    date_to: Optional[date] = Query(default=None, description="終了日 (YYYY-MM-DD)"),
+    date_to:   Optional[date] = Query(default=None, description="終了日 (YYYY-MM-DD)"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
 ):
     """
-    注文一覧取得 API
+    GOOD: WHERE条件を SQL 側で処理 + N+1解消 (合計2クエリ)
+    ─────────────────────────────────────────────────────────
+    改善前:
+      1. SELECT * FROM orders                          (100,000行全件取得)
+      2. Python でフィルタ・ページネーション
+      3. 注文ごとに SELECT * FROM order_items          (N+1)
+      4. 明細ごとに SELECT name FROM products          (N+1 ネスト)
+      → ワーストケース: 1 + 20 + 60 = 81クエリ以上
 
-    BAD: orders を全件取得してからアプリ側でフィルタリング
-      → 10万件の注文を全部 Python に読み込んでからフィルタ
-      → メモリ使用量も爆発する
-
-    BAD: ページネーションも OFFSET 方式
-      → page=5000 なら 100,000 件スキャン後に20件返す
+    改善後:
+      1. SQL に WHERE/LIMIT/OFFSET → 必要分だけ取得
+         COUNT(*) OVER() で総数も同時取得
+      2. 取得した order_ids を ANY() で一括取得 (items + products JOIN)
+      → 常に 2クエリ固定
     """
     db_cursor = request.app.state.db_cursor
+    offset    = (page - 1) * limit
 
     with db_cursor() as cur:
-        # BAD: WHERE 条件なしで全件取得！
-        # user_id, status, date 全てのフィルタを無視して全件取得
-        cur.execute("SELECT * FROM orders ORDER BY created_at DESC")
-        all_orders = cur.fetchall()
+        # ── GOOD: WHERE条件を SQL 側に移動 ─────────────────────
+        conditions = []
+        params     = []
+        if user_id:
+            conditions.append("o.user_id = %s")
+            params.append(user_id)
+        if status:
+            conditions.append("o.status = %s")
+            params.append(status)
+        if date_from:
+            conditions.append("o.created_at >= %s")
+            params.append(date_from)
+        if date_to:
+            conditions.append("o.created_at < %s")
+            params.append(date_to)
 
-        # BAD: Python 側でフィルタリング（DB でやるべき）
-        filtered = []
-        for order in all_orders:
-            if user_id and order["user_id"] != user_id:
-                continue
-            if status and order["status"] != status:
-                continue
-            if date_from and order["created_at"].date() < date_from:
-                continue
-            if date_to and order["created_at"].date() > date_to:
-                continue
-            filtered.append(order)
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
 
-        # BAD: Python 側でページネーション
-        total = len(filtered)
-        offset = (page - 1) * limit
-        paginated = filtered[offset: offset + limit]
+        # クエリ①: 注文一覧 (LIMIT付き + 総数をウィンドウ関数で同時取得)
+        cur.execute(f"""
+            SELECT
+                o.id, o.user_id, o.status, o.total_amount, o.created_at,
+                COUNT(*) OVER() AS total_count
+            FROM orders o
+            {where}
+            ORDER BY o.created_at DESC
+            LIMIT %s OFFSET %s
+        """, params + [limit, offset])
+        orders = cur.fetchall()
 
-        result = []
-        for order in paginated:
-            # BAD: N+1 問題
-            # 注文ごとに order_items を個別クエリで取得
-            cur.execute(
-                "SELECT * FROM order_items WHERE order_id = %s",
-                (order["id"],),
-            )
-            items = cur.fetchall()
+        if not orders:
+            return {"items": [], "total": 0, "page": page, "limit": limit, "pages": 0}
 
-            # BAD: N+1 のさらにネスト
-            # 明細ごとに product 名を個別クエリで取得
-            item_details = []
-            for item in items:
-                cur.execute(
-                    "SELECT name FROM products WHERE id = %s",
-                    (item["product_id"],),
-                )
-                product = cur.fetchone()
-                item_details.append({
-                    "product_name": product["name"] if product else "不明",
-                    "quantity": item["quantity"],
-                    "unit_price": float(item["unit_price"]),
-                })
+        total     = orders[0]["total_count"]
+        order_ids = [o["id"] for o in orders]
 
-            result.append({
-                "id": order["id"],
-                "user_id": order["user_id"],
-                "status": order["status"],
-                "total_amount": float(order["total_amount"]),
-                "created_at": order["created_at"].isoformat(),
-                "items": item_details,
-            })
+        # クエリ②: 全注文分の明細を ANY() で一括取得 — N+1解消
+        # ANY(%s) に配列を渡すことで WHERE order_id IN (...) と同等
+        cur.execute("""
+            SELECT
+                oi.order_id, oi.quantity, oi.unit_price,
+                p.name AS product_name
+            FROM order_items oi
+            JOIN products p ON p.id = oi.product_id
+            WHERE oi.order_id = ANY(%s)
+        """, (order_ids,))
+        all_items = cur.fetchall()
 
-    logger.warning(
-        f"list_orders: 全 {len(all_orders)} 件取得後に {total} 件にフィルタ "
-        f"（page={page}）— これは非常に非効率！"
+    # Python側でグループ化 (DBから届いたデータを整理するだけ)
+    items_by_order: dict = {}
+    for item in all_items:
+        oid = item["order_id"]
+        items_by_order.setdefault(oid, []).append({
+            "product_name": item["product_name"],
+            "quantity":     item["quantity"],
+            "unit_price":   float(item["unit_price"]),
+        })
+
+    result_items = [
+        {
+            "id":           o["id"],
+            "user_id":      o["user_id"],
+            "status":       o["status"],
+            "total_amount": float(o["total_amount"]),
+            "created_at":   o["created_at"].isoformat(),
+            "items":        items_by_order.get(o["id"], []),
+        }
+        for o in orders
+    ]
+
+    logger.info(
+        f"list_orders: {len(result_items)} 件取得 (total={total}, page={page}, 2クエリ完了)"
     )
 
     return {
-        "items": result,
+        "items": result_items,
         "total": total,
-        "page": page,
+        "page":  page,
         "limit": limit,
-        "pages": (total + limit - 1) // limit if total > 0 else 0,
+        "pages": (total + limit - 1) // limit,
     }
 
 
 @router.get("/stats")
 def order_stats(request: Request):
     """
-    注文統計 API
-
-    BAD: ステータス別件数をアプリ側で集計
-      → 全件取得してから Python の dict で集計
-      → GROUP BY を DB 側でやれば一発で済む
+    GOOD: GROUP BY を DB 側に委譲 + Redis キャッシュ
+    ─────────────────────────────────────────────────────────
+    改善前: SELECT * FROM orders (100,000行) → Python dict で集計
+    改善後: GROUP BY status → DB が1クエリで集計して返す
+    + キャッシュ (TTL 5分): 統計は頻繁に変わらないのでキャッシュ効果大
     """
     db_cursor = request.app.state.db_cursor
+    redis     = request.app.state.redis_client
+
+    cache_key = "tuned:order:stats"
+    if redis:
+        cached = redis.get(cache_key)
+        if cached:
+            logger.info("order_stats: cache HIT")
+            return json.loads(cached)
 
     with db_cursor() as cur:
-        # BAD: 全件取得して Python 側で集計
-        cur.execute("SELECT status, total_amount FROM orders")
-        all_orders = cur.fetchall()
+        # GOOD: GROUP BY でDB側に集計
+        cur.execute("""
+            SELECT
+                status,
+                COUNT(*)          AS count,
+                SUM(total_amount) AS total_amount
+            FROM orders
+            GROUP BY status
+            ORDER BY status
+        """)
+        rows = cur.fetchall()
 
-    # BAD: アプリ側で集計（GROUP BY でDB側に任せるべき）
-    stats = {}
-    for order in all_orders:
-        s = order["status"]
-        if s not in stats:
-            stats[s] = {"count": 0, "total_amount": 0.0}
-        stats[s]["count"] += 1
-        stats[s]["total_amount"] += float(order["total_amount"])
+    stats = {
+        r["status"]: {
+            "count":        r["count"],
+            "total_amount": float(r["total_amount"]),
+        }
+        for r in rows
+    }
+    total_orders = sum(r["count"] for r in rows)
+    result = {"stats": stats, "total_orders": total_orders}
 
-    return {"stats": stats, "total_orders": len(all_orders)}
+    if redis:
+        redis.setex(cache_key, CACHE_TTL_STATS, json.dumps(result))
+        logger.info(f"order_stats: cache SET (TTL={CACHE_TTL_STATS}s)")
+
+    return result
 
 
 @router.get("/{order_id}")
 def get_order(order_id: int, request: Request):
     """
-    注文詳細取得 API
+    GOOD: JOIN で 3層N+1 → 2クエリ化 + Redis キャッシュ
+    ─────────────────────────────────────────────────────────
+    改善前: 1注文5明細の場合
+      1. SELECT * FROM orders WHERE id=?
+      2. SELECT name,email FROM users WHERE id=?
+      3. SELECT * FROM order_items WHERE order_id=?
+      4. SELECT name FROM products WHERE id=?  × 5  (N+1)
+      5. SELECT name FROM categories WHERE id=?× 5  (N+1 ネスト)
+      合計: 13クエリ
 
-    BAD: キャッシュなし + N+1 問題
+    改善後:
+      1. orders JOIN users (注文+ユーザー情報)
+      2. order_items JOIN products JOIN categories (明細+商品+カテゴリ一括)
+      合計: 2クエリ (+ キャッシュヒット時は0クエリ)
     """
     db_cursor = request.app.state.db_cursor
+    redis     = request.app.state.redis_client
+
+    cache_key = f"tuned:order:{order_id}"
+    if redis:
+        cached = redis.get(cache_key)
+        if cached:
+            logger.info(f"get_order: cache HIT (order_id={order_id})")
+            return json.loads(cached)
 
     with db_cursor() as cur:
-        cur.execute("SELECT * FROM orders WHERE id = %s", (order_id,))
+        # クエリ①: orders + users を JOIN で一括取得
+        cur.execute("""
+            SELECT
+                o.id, o.status, o.total_amount, o.created_at,
+                u.id    AS user_id,
+                u.name  AS user_name,
+                u.email AS user_email
+            FROM orders o
+            JOIN users u ON u.id = o.user_id
+            WHERE o.id = %s
+        """, (order_id,))
         order = cur.fetchone()
 
         if not order:
             raise HTTPException(status_code=404, detail="Order not found")
 
-        # BAD: ユーザー情報を個別クエリで取得
-        cur.execute("SELECT name, email FROM users WHERE id = %s", (order["user_id"],))
-        user = cur.fetchone()
-
-        # BAD: order_items を個別クエリで取得
-        cur.execute("SELECT * FROM order_items WHERE order_id = %s", (order_id,))
+        # クエリ②: order_items + products + categories を JOIN で一括取得
+        cur.execute("""
+            SELECT
+                oi.product_id, oi.quantity, oi.unit_price,
+                p.name  AS product_name,
+                c.name  AS category_name
+            FROM order_items oi
+            JOIN products p   ON p.id = oi.product_id
+            LEFT JOIN categories c ON c.id = p.category_id
+            WHERE oi.order_id = %s
+        """, (order_id,))
         items = cur.fetchall()
 
-        item_details = []
-        for item in items:
-            # BAD: product 情報をさらに個別クエリで取得（N+1 のネスト）
-            cur.execute(
-                "SELECT name, price, category_id FROM products WHERE id = %s",
-                (item["product_id"],),
-            )
-            product = cur.fetchone()
-
-            if product:
-                # BAD: category 情報もさらに個別クエリ（N+1 の 3層ネスト！）
-                cur.execute(
-                    "SELECT name FROM categories WHERE id = %s",
-                    (product["category_id"],),
-                )
-                category = cur.fetchone()
-            else:
-                category = None
-
-            item_details.append({
-                "product_id": item["product_id"],
-                "product_name": product["name"] if product else "不明",
-                "category_name": category["name"] if category else "不明",
-                "quantity": item["quantity"],
-                "unit_price": float(item["unit_price"]),
-                "subtotal": item["quantity"] * float(item["unit_price"]),
-            })
-
-    return {
+    result = {
         "id": order["id"],
         "user": {
-            "id": order["user_id"],
-            "name": user["name"] if user else "不明",
-            "email": user["email"] if user else "不明",
+            "id":    order["user_id"],
+            "name":  order["user_name"],
+            "email": order["user_email"],
         },
-        "status": order["status"],
+        "status":       order["status"],
         "total_amount": float(order["total_amount"]),
-        "created_at": order["created_at"].isoformat(),
-        "items": item_details,
+        "created_at":   order["created_at"].isoformat(),
+        "items": [
+            {
+                "product_id":    item["product_id"],
+                "product_name":  item["product_name"],
+                "category_name": item["category_name"],
+                "quantity":      item["quantity"],
+                "unit_price":    float(item["unit_price"]),
+                "subtotal":      item["quantity"] * float(item["unit_price"]),
+            }
+            for item in items
+        ],
     }
+
+    if redis:
+        redis.setex(cache_key, CACHE_TTL_DETAIL, json.dumps(result))
+        logger.info(f"get_order: cache SET (order_id={order_id}, TTL={CACHE_TTL_DETAIL}s)")
+
+    return result

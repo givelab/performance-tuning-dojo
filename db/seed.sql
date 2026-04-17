@@ -108,12 +108,20 @@ CROSS JOIN LATERAL (
 JOIN products p ON p.id = (random() * 49999 + 1)::INTEGER;
 
 -- total_amount を order_items から集計して更新
+-- GOOD: 相関サブクエリの代わりに GROUP BY + FROM句 JOIN で一括更新
+-- 一時インデックスで UPDATE を高速化（後で本インデックスに置き換え）
+CREATE INDEX idx_seed_tmp_oi_order_id ON order_items(order_id);
+
 UPDATE orders o
-SET total_amount = (
-    SELECT COALESCE(SUM(oi.quantity * oi.unit_price), 0)
-    FROM order_items oi
-    WHERE oi.order_id = o.id
-);
+SET total_amount = sub.total
+FROM (
+    SELECT order_id, COALESCE(SUM(quantity * unit_price), 0) AS total
+    FROM order_items
+    GROUP BY order_id
+) sub
+WHERE o.id = sub.order_id;
+
+DROP INDEX idx_seed_tmp_oi_order_id;
 
 -- ────────────────────────────────────────────────────────────
 -- reviews（80,000件）
